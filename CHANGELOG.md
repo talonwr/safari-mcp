@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.25.0-randall.1] - 2026-12-18
+
+A temporary fork ([talonwr/safari-mcp](https://github.com/talonwr/safari-mcp), branch `randall`) of 2.25.0 with one fix, kept only until upstream releases a fix for [#270](https://github.com/achiya-automation/safari-mcp/issues/270); then its users go back to the npm package and the released extension.
+
+### Fixed
+- **One `safari_click` or `safari_fill` acts once on a busy page too** ([#270](https://github.com/achiya-automation/safari-mcp/issues/270)). `sendContentCommand` gave the content bridge 1.5 seconds to answer and then scheduled the same click or fill itself through `scripting.executeScript`; on a page whose main thread was busy the message had already been delivered, so when the page freed up both ran. Measured in Safari 27.2 on a page with a counter button and a 3-second busy loop: one click took the counter from 0 to 2. Each command now carries an id, and whichever of the bridge and the scheduled fallback runs first claims it in the page (a cancelable event on the document, as `evaluate` claims its runId, so the claim holds across worlds); the other skips it. The fallback claims before looking for the element, so a late bridge cannot act after a miss sent the caller on to the frame fallback either. Its reply now says the outcome is unconfirmed: `Scheduled mcp-content-click (unconfirmed): …` when it dispatched the action, and `Handled mcp-content-click late (unconfirmed): …` when the bridge had already run it, both telling the agent not to repeat it. `test/content-command-once.test.mjs`. The extension app has to be rebuilt. Manifest 2.10.36.1.
+
 ## [2.25.0] - 2026-12-14
 
 ### Added
