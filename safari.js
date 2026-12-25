@@ -1711,6 +1711,98 @@ async function _helperAxDomOnce(domId, action, value, timeout) {
   }));
 }
 
+// Acts on a web element found by its ACCESSIBLE NAME in Safari's accessibility tree (see
+// axLabelAct in safari-helper.swift). No page JavaScript at all — so it reaches buttons inside
+// iframes (same- or cross-origin) and works on pages whose CSP blocks injected scripts. The
+// helper searches ONLY the window whose id is `windowId`, and only its web content.
+// Same settle problem as _helperAxDom: a freshly selected background tab (or a frame that is
+// still loading) reaches the AX tree a beat later, so a miss is retried before it is final.
+async function _helperAxLabel(cmd, timeout = 15000) {
+  let last;
+  for (const wait of [300, 700, 1200, 0]) {
+    try {
+      return await _helperAxLabelOnce(cmd, timeout);
+    } catch (e) {
+      last = e;
+      if (!wait || !/^ax-label-not-found/.test(e.message)) throw e;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+  throw last;
+}
+
+async function _helperAxLabelOnce(cmd, timeout) {
+  await assertScreenUnlocked();
+  return _withHelperLock(() => new Promise((resolve, reject) => {
+    if (!_helperProc) startHelper();
+    if (!_helperProc || !_helperProc.stdin || !_helperProc.stdin.writable) {
+      reject(new Error("safari-helper not available for accessibility input"));
+      return;
+    }
+    let resolved = false;
+    const timer = setTimeout(() => {
+      if (resolved) return;
+      resolved = true;
+      _replaceHelperCb(cb, () => {});
+      reject(new Error("accessibility input timeout"));
+    }, timeout);
+    function cb(line) {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(timer);
+      let parsed;
+      try { parsed = JSON.parse(line); } catch { resolve({ result: line }); return; }
+      if (parsed.error) {
+        // An old helper binary has no axLabel command and answers with its generic error.
+        if (/expected 'script'/.test(parsed.error)) {
+          reject(new Error("safari-helper is too old for label targeting — rebuild/reinstall safari-mcp"));
+        } else reject(new Error(parsed.error));
+      } else resolve(parsed);
+    }
+    _helperQueue.push(cb);
+    try {
+      _helperProc.stdin.write(_helperLine({ axLabel: cmd }, cb));
+    } catch (e) {
+      _dropHelperCb(cb);
+      clearTimeout(timer);
+      resolved = true;
+      reject(e);
+    }
+  }));
+}
+
+// The numeric AppleScript/CG window id of the window a native call is acting in: the pinned
+// window when one is set, otherwise the profile's target window.
+async function _nativeWindowId() {
+  if (_pinnedWindowOverride?.winId) return _pinnedWindowOverride.winId;
+  await refreshTargetWindow();
+  const id = Number(await osascriptFast(`tell application "Safari" to return (id of ${getTargetWindowRef()}) as text`));
+  if (!Number.isFinite(id) || id <= 0) throw new Error("Could not resolve the Safari window for label targeting");
+  return id;
+}
+
+// Run fn with this session's tab selected in its own window: the locus-pinned window when the
+// extension named one, the profile window otherwise. Shared by the label paths.
+async function _withSessionTabFronted(locus, fn) {
+  if (locus) {
+    const pinned = await _pinWindowFromLocus(locus);
+    if (pinned) {
+      const out = await _withPinnedTabFronted(pinned, fn);
+      return `${out} [pinned win ${pinned.winId} tab ${pinned.tabIndex}]`;
+    }
+    return `${await _withTargetTabFronted(fn)} [locus unmatched: win ${locus.windowId} tab ${locus.index}]`;
+  }
+  return await _withTargetTabFronted(fn);
+}
+
+async function _nativeLabelAct({ label, role, nth, action, value }) {
+  const cmd = { windowId: await _nativeWindowId(), label: String(label), action };
+  if (role) cmd.role = String(role);
+  if (nth !== undefined && nth !== null) cmd.nth = Math.max(1, Math.floor(Number(nth)) || 1);
+  if (value !== undefined) cmd.value = value;
+  return await _helperAxLabel(cmd);
+}
+
 // JS that finds an element, and stamps it with a DOM id the helper can find in the AX
 // tree (WebKit exposes ids as AXDOMIdentifier). A unique existing id is reused; otherwise
 // a temporary one goes on, and _axUnstampJs puts the original back.
@@ -2686,6 +2778,8 @@ export async function nativeClick(args) {
   // unusable on exactly the pages that need it: business.facebook.com stalls injection,
   // so ensureHelpers threw INJECT_ERR and the OS-level click — the one thing React's
   // isTrusted-gated handlers do accept — never got to fire.
+  // label: found by accessible name in the accessibility tree, any frame, no page JS at all.
+  if (args?.label) return await _withSessionTabFronted(args.locus, () => _nativeClickByLabel(args));
   const needsLookup = !!(args?.ref || args?.selector || args?.text);
   if (needsLookup) await ensureHelpers();
   // When the extension told us exactly which window+tab holds this session's page,
@@ -2701,6 +2795,16 @@ export async function nativeClick(args) {
   }
   // The event is routed to the window's SELECTED tab, so ours has to be it. See _withTargetTabFronted.
   return await _withTargetTabFronted(() => _nativeClickImpl(args));
+}
+
+async function _nativeClickByLabel({ label, role, nth, doubleClick = false }) {
+  // A double click needs a dblclick event, which only page JS could add — and the label path
+  // exists precisely for frames and CSP-locked pages that page JS cannot reach.
+  if (doubleClick) throw new Error("doubleClick is not supported with label — use ref/selector/text, or click twice");
+  const r = await _nativeLabelAct({ label, role, nth, action: "press" });
+  const state = typeof r.valueAfter === "number" ? `, now ${r.valueAfter ? "checked" : "unchecked"}` : "";
+  return `Native clicked: ${r.role} "${r.name}"${r.inFrame ? " inside a frame" : ""} by label` +
+    ` (${r.result}${state}; Safari stayed in the background)`;
 }
 
 // Translate an extension locus ({windowId (extension-side), index, url, title}) into an
@@ -3454,8 +3558,17 @@ const macKeyCodeMap = {
 export async function nativeType(args) {
   // Before the probe focuses the field, and before any text reaches the clipboard.
   await assertScreenUnlocked();
-  await ensureHelpers();
   if (!args || !args.value) throw new Error("nativeType requires 'value'");
+  if (args.label) {
+    // No page JS: the field is found by accessible name in any frame, and its value is set
+    // through the accessibility tree (isTrusted beforeinput/input). Replaces the field's value.
+    return await _withSessionTabFronted(args.locus, async () => {
+      const r = await _nativeLabelAct({ label: args.label, role: args.role, nth: args.nth, action: "value", value: args.value });
+      return `Typed ${args.value.length} chars into ${r.role} "${r.name}"${r.inFrame ? " inside a frame" : ""} by label` +
+        ` (accessibility input, isTrusted, field value replaced; ${r.result}; Safari stayed in the background)`;
+    });
+  }
+  await ensureHelpers();
   return await _withTargetTabFronted(() => _nativeTypeImpl(args));
 }
 

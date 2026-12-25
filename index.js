@@ -3243,7 +3243,7 @@ async function _nativeOrPageEvents(args, native, pageEvents) {
 
 server.tool(
   "safari_native_click",
-  "Real click performed by WebKit through the macOS accessibility tree — mousedown/mouseup/click arrive with isTrusted: true, so WAF/bot-gated and isTrusted-checking handlers accept it (G2, Cloudflare, Google editors). Runs in the background: Safari is never activated, no window is raised and the mouse does not move. Use when regular safari_click has no effect or is rejected. Use ref (from snapshot), selector, text, or x/y. When using ref, always take a FRESH safari_snapshot first. On a locked screen it clicks with page events instead.",
+  "Real click performed by WebKit through the macOS accessibility tree — mousedown/mouseup/click arrive with isTrusted: true, so WAF/bot-gated and isTrusted-checking handlers accept it (G2, Cloudflare, Google editors). Runs in the background: Safari is never activated, no window is raised and the mouse does not move. Use when regular safari_click has no effect or is rejected. Use ref (from snapshot), selector, text, x/y, or label. When using ref, always take a FRESH safari_snapshot first. label targets an element by its accessible name anywhere in the tab, including inside iframes (same- or cross-origin), without page JavaScript — use it for buttons in embedded frames, on CSP-locked pages, or when other targeting fails. On a locked screen it clicks with page events instead (not available with label).",
   {
     receipt: z.string().optional().describe("Tab receipt from safari_new_tab — pins this call to that tab (survives reconnects/subagents)"),
     ref: z.string().optional().describe("Ref ID from safari_snapshot (e.g. '0_5')"),
@@ -3251,6 +3251,9 @@ server.tool(
     text: z.string().optional().describe("Visible text to find and click"),
     x: z.coerce.number().optional().describe("Viewport X coordinate"),
     y: z.coerce.number().optional().describe("Viewport Y coordinate"),
+    label: z.string().optional().describe("An element's accessible name (button text, aria-label, field label), found anywhere in the tab including inside frames; exact case-insensitive match first, then contains. Use for buttons in embedded frames or when other targeting fails"),
+    role: z.string().optional().describe("With label: only elements of this role (button, checkbox, radio, link, textbox, combobox, menuitem…)"),
+    nth: z.coerce.number().int().min(1).optional().describe("With label: which match to use when several share the name (1 = first, in document order)"),
     doubleClick: z.boolean().optional().default(false).describe("Double-click instead of single click"),
     requireTrusted: z.boolean().optional().describe("On a locked screen, fail instead of falling back to page events"),
   },
@@ -3269,13 +3272,17 @@ server.tool(
       let locus = null;
       try { locus = await _tabLocusFromExtension(); } catch (_e) { /* AppleScript-only mode */ }
       return safari.nativeClick({ ...args, locus });
-    }, () => args.doubleClick
-      ? extensionOrFallback("double_click", {
-          selector: args.ref ? safari.refSelector(args.ref) : args.selector, x: args.x, y: args.y, ..._explicitReceipt(args),
-        }, () => safari.doubleClick({ ...args, selector: args.ref ? safari.refSelector(args.ref) : args.selector }))
-      : extensionOrFallback("click", {
-          ref: args.ref, selector: args.selector, text: args.text, x: args.x, y: args.y, ..._explicitReceipt(args),
-        }, () => safari.click(args)));
+    }, (locked) => {
+      // A label can sit inside a frame page events cannot reach, so there is no honest fallback.
+      if (args.label) throw locked;
+      return args.doubleClick
+        ? extensionOrFallback("double_click", {
+            selector: args.ref ? safari.refSelector(args.ref) : args.selector, x: args.x, y: args.y, ..._explicitReceipt(args),
+          }, () => safari.doubleClick({ ...args, selector: args.ref ? safari.refSelector(args.ref) : args.selector }))
+        : extensionOrFallback("click", {
+            ref: args.ref, selector: args.selector, text: args.text, x: args.x, y: args.y, ..._explicitReceipt(args),
+          }, () => safari.click(args));
+    });
   }
 );
 
@@ -3342,17 +3349,27 @@ server.tool(
 
 server.tool(
   "safari_native_type",
-  "Insert text as real input, in the background (Safari is never activated). Inputs and textareas get it through the macOS accessibility tree (isTrusted beforeinput/input, any language, clipboard untouched); rich editors (contenteditable) get a real paste (Cmd+V to the Safari window). Unlike safari_fill which manipulates DOM directly (breaking React/ProseMirror state), this goes through the real paste pipeline — ProseMirror/Slate/Draft.js process the paste event natively and update their internal model. After native_type, pressing Enter (via safari_native_keyboard) will actually submit the form because the framework state matches the DOM. Saves and restores the user's clipboard. No focus stealing. Use for Discord, Slack, and any editor where safari_fill works visually but the content isn't 'really there' when you try to submit. On a locked screen it types with page events instead, clipboard untouched.",
+  "Insert text as real input, in the background (Safari is never activated). Inputs and textareas get it through the macOS accessibility tree (isTrusted beforeinput/input, any language, clipboard untouched); rich editors (contenteditable) get a real paste (Cmd+V to the Safari window). Unlike safari_fill which manipulates DOM directly (breaking React/ProseMirror state), this goes through the real paste pipeline — ProseMirror/Slate/Draft.js process the paste event natively and update their internal model. After native_type, pressing Enter (via safari_native_keyboard) will actually submit the form because the framework state matches the DOM. Saves and restores the user's clipboard. No focus stealing. Use for Discord, Slack, and any editor where safari_fill works visually but the content isn't 'really there' when you try to submit. label targets a field by its accessible name anywhere in the tab, including inside iframes, without page JavaScript (the field's value is replaced) — use it for fields in embedded frames, on CSP-locked pages, or when other targeting fails. On a locked screen it types with page events instead, clipboard untouched (not available with label).",
   {
     receipt: z.string().optional().describe("Tab receipt from safari_new_tab — pins this call to that tab (survives reconnects/subagents)"),
     value: z.string().describe("Text to insert via clipboard paste"),
     selector: z.string().optional().describe("CSS selector of the editor element to focus first"),
     ref: z.string().optional().describe("Ref ID from safari_snapshot to focus first"),
+    label: z.string().optional().describe("A field's accessible name (label, placeholder, aria-label), found anywhere in the tab including inside frames; replaces the field's value. Use for fields in embedded frames or when other targeting fails"),
+    role: z.string().optional().describe("With label: only elements of this role (textbox, combobox, searchbox…)"),
+    nth: z.coerce.number().int().min(1).optional().describe("With label: which match to use when several share the name (1 = first, in document order)"),
     requireTrusted: z.boolean().optional().describe("On a locked screen, fail instead of falling back to page events"),
   },
   async (args) => {
     _assertTabOwnership("native_type", _explicitReceipt(args));
-    return _nativeOrPageEvents(args, () => safari.nativeType(args), () => {
+    return _nativeOrPageEvents(args, async () => {
+      if (!args.label) return safari.nativeType(args);
+      // Pin the label search to the window that holds this session's tab, like native_click.
+      let locus = null;
+      try { locus = await _tabLocusFromExtension(); } catch (_e) { /* AppleScript-only mode */ }
+      return safari.nativeType({ ...args, locus });
+    }, (locked) => {
+      if (args.label) throw locked; // no page-events equivalent for a frame field
       const selector = args.ref ? safari.refSelector(args.ref) : args.selector;
       return extensionOrFallback(
         "type_text", { text: args.value, selector, ..._explicitReceipt(args) },

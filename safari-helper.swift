@@ -7,6 +7,9 @@
 //   {"click": {"x": 500, "y": 300, "windowId": 4127}}  — CGEvent click targeted to window
 //   {"click": {"x": 500, "y": 300, "windowId": 4127, "double": true}}  — double-click
 //   (windowId is optional — if omitted, falls back to global post)
+//   {"axDom": {"id": "mcpax-…", "action": "press"}}  — AX act on a stamped DOM id
+//   {"axLabel": {"windowId": 4127, "label": "Submit", "role": "button", "nth": 1, "action": "press"}}
+//     — AX act on an element by accessible name, any frame, only in that window
 // Output: JSON lines {"result": "..."} or {"error": "..."} on stdout
 
 import Foundation
@@ -187,6 +190,257 @@ func axDomAct(domId: String, action: String, value: String?) -> [String: Any] {
   }
   if err != .success { return ["error": "ax-\(action)-failed (\(err.rawValue)) on \(role)"] }
   return ["result": "ax \(action) on \(role) (\(head) nodes)"]
+}
+
+
+// ========== AX act on a web element by ACCESSIBLE NAME, inside one window ==========
+// axDomAct needs the Node side to stamp a DOM id with JS in the top document, which cannot
+// reach into iframes and fails outright on pages whose CSP blocks script strings. This finds
+// the element in Safari's AX tree by its accessible name instead — the AX tree spans every
+// frame of the selected tab (each iframe is a nested AXWebArea), so a button in an embedded
+// Google/Stripe/login frame is as reachable as one in the top page.
+//
+// Scope is deliberately narrow: ONLY the window whose CGWindowID is `windowId` (the window
+// the Node side pinned for this session), and only inside that window's web content
+// (AXWebArea subtrees — never the toolbar, tab bar or sidebar). A matching label in any
+// other window is never looked at, let alone pressed.
+
+// Private but long-stable (yabai, Hammerspoon, Rectangle all rely on it): the CGWindowID
+// behind an AX window element. The public AX API has no way to tie the two together.
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ identifier: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+func axWindowNumber(_ el: AXUIElement) -> Int64? {
+  var wid: CGWindowID = 0
+  guard _AXUIElementGetWindow(el, &wid) == .success, wid != 0 else { return nil }
+  return Int64(wid)
+}
+
+// AX role → short lowercase name ("AXCheckBox" → "checkbox"), and the aliases an agent is
+// likely to type (ARIA names, HTML-ish names) mapped onto the same short names.
+func axShortRole(_ role: String) -> String {
+  var r = role.lowercased()
+  if r.hasPrefix("ax") { r.removeFirst(2) }
+  return r
+}
+let _axRoleAliases: [String: [String]] = [
+  "checkbox": ["checkbox"], "check": ["checkbox"], "switch": ["checkbox", "switch"],
+  "radio": ["radiobutton"], "radiobutton": ["radiobutton"],
+  "button": ["button", "popupbutton", "menubutton", "togglebutton"],
+  "link": ["link"], "a": ["link"],
+  "textbox": ["textfield", "textarea", "searchfield", "securetextfield", "combobox"],
+  "textfield": ["textfield", "searchfield", "securetextfield"], "input": ["textfield", "searchfield", "securetextfield", "combobox"],
+  "searchbox": ["searchfield", "textfield"], "searchfield": ["searchfield", "textfield"],
+  "textarea": ["textarea"], "combobox": ["combobox"],
+  "select": ["popupbutton", "combobox"], "popup": ["popupbutton"], "popupbutton": ["popupbutton"],
+  "menuitem": ["menuitem", "menuitemcheckbox", "menuitemradio"], "tab": ["radiobutton", "tab"],
+  "option": ["menuitem", "cell", "statictext"],
+]
+let _axPressableRoles: Set<String> = [
+  "AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXPopUpButton", "AXMenuItem",
+  "AXMenuButton", "AXToggle", "AXSwitch", "AXDisclosureTriangle",
+  "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField",
+]
+let _axEditableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"]
+
+func axNormLabel(_ s: String) -> String {
+  let folded = s.replacingOccurrences(of: "\u{2019}", with: "'")
+    .replacingOccurrences(of: "\u{2018}", with: "'")
+    .replacingOccurrences(of: "\u{00A0}", with: " ")
+    .lowercased()
+  return folded.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+}
+
+func axLabelAct(windowId: Int64, label: String, role: String?, nth: Int, action: String, value: String?) -> [String: Any] {
+  if !AXIsProcessTrusted() {
+    return ["error": "accessibility-not-granted", "needsApproval": true,
+            "hint": "Grant Accessibility to safari-helper: System Settings > Privacy & Security > Accessibility, then retry."]
+  }
+  guard windowId > 0 else { return ["error": "ax-label needs the session's windowId"] }
+  let want = axNormLabel(label)
+  guard !want.isEmpty else { return ["error": "ax-label needs a non-empty label"] }
+  guard ["press", "focus", "value"].contains(action) else { return ["error": "unknown axLabel action: \(action)"] }
+  guard let safari = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").first else {
+    return ["error": "Safari process not found"]
+  }
+  let app = AXUIElementCreateApplication(safari.processIdentifier)
+  AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+  func attr(_ el: AXUIElement, _ n: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, n as CFString, &v) == .success else { return nil }
+    return v
+  }
+  func str(_ el: AXUIElement, _ n: String) -> String? {
+    guard let val = attr(el, n), CFGetTypeID(val) == CFStringGetTypeID() else { return nil }
+    let s = (val as! CFString) as String
+    return s.isEmpty ? nil : s
+  }
+  func kids(_ el: AXUIElement) -> [AXUIElement] {
+    (attr(el, kAXChildrenAttribute as String) as? [AXUIElement]) ?? []
+  }
+  func actions(_ el: AXUIElement) -> [String] {
+    var a: CFArray?
+    guard AXUIElementCopyActionNames(el, &a) == .success, let arr = a as? [String] else { return [] }
+    return arr
+  }
+
+  // ---- 1. The pinned window, and nothing else ----
+  guard let windows = attr(app, kAXWindowsAttribute as String) as? [AXUIElement], !windows.isEmpty else {
+    return ["error": "ax-no-windows — Safari has no window, or the screen is locked"]
+  }
+  var win: AXUIElement? = windows.first(where: { axWindowNumber($0) == windowId })
+  var how = "windowid"
+  if win == nil {
+    // Fallback when the private call is unavailable: the CG window's title + frame, and only
+    // when exactly ONE AX window matches both — same-size profile windows are common, so an
+    // ambiguous match is refused rather than guessed.
+    how = "frame+title"
+    let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]])?.first
+    if let info = info, let b = info[kCGWindowBounds as String] as? [String: Any],
+       let rect = CGRect(dictionaryRepresentation: b as CFDictionary) {
+      let title = info[kCGWindowName as String] as? String
+      let hits = windows.filter { w in
+        var p = CGPoint.zero, s = CGSize.zero
+        if let pv = attr(w, kAXPositionAttribute as String) { AXValueGetValue(pv as! AXValue, .cgPoint, &p) }
+        if let sv = attr(w, kAXSizeAttribute as String) { AXValueGetValue(sv as! AXValue, .cgSize, &s) }
+        let sameFrame = abs(p.x - rect.origin.x) < 2 && abs(p.y - rect.origin.y) < 2 &&
+          abs(s.width - rect.width) < 2 && abs(s.height - rect.height) < 2
+        return sameFrame && title != nil && str(w, kAXTitleAttribute as String) == title
+      }
+      if hits.count == 1 { win = hits[0] }
+    }
+  }
+  guard let window = win else {
+    return ["error": "ax-window-not-found — no Safari window with id \(windowId) (closed, or the screen is locked)"]
+  }
+  if str(window, kAXRoleAttribute as String) == "AXApplication" {
+    return ["error": "ax-no-windows — the screen is locked"]
+  }
+
+  // ---- 2. The window's web content: top-level AXWebArea(s), not the browser chrome ----
+  let deadline = Date().addingTimeInterval(8)
+  var webAreas: [AXUIElement] = []
+  var q: [AXUIElement] = [window]
+  var head = 0
+  while head < q.count && head < 5_000 && Date() < deadline {
+    let el = q[head]; head += 1
+    let r = str(el, kAXRoleAttribute as String)
+    if r == "AXApplication" { continue }
+    if r == "AXWebArea" { webAreas.append(el); continue }  // its subtree is walked below
+    q.append(contentsOf: kids(el))
+  }
+  if webAreas.isEmpty {
+    return ["error": "ax-label-not-found — no web content in window \(windowId) (the tab must be the selected tab of its window, or it is still loading)"]
+  }
+
+  // ---- 3. Candidates in document order (DFS), across every frame ----
+  let wantRoles: Set<String>? = role.map { r in
+    let k = axShortRole(r.trimmingCharacters(in: .whitespaces))
+    return Set(_axRoleAliases[k] ?? [k])
+  }
+  struct Cand { let el: AXUIElement; let role: String; let names: [String]; let frameDepth: Int }
+  var cands: [Cand] = []
+  var visited = 0
+  var stack: [(AXUIElement, Int)] = webAreas.reversed().map { ($0, 0) }
+  while let (el, depth) = stack.popLast(), visited < 60_000, Date() < deadline {
+    visited += 1
+    guard let r = str(el, kAXRoleAttribute as String), r != "AXApplication" else { continue }
+    let isNestedWebArea = r == "AXWebArea" && !webAreas.contains(where: { CFEqual($0, el) })
+    let d = isNestedWebArea ? depth + 1 : depth
+    let short = axShortRole(r)
+    let sub = str(el, kAXSubroleAttribute as String).map(axShortRole)
+    var eligible = _axPressableRoles.contains(r)
+    if let wr = wantRoles {
+      let roleOK = wr.contains(short) || (sub.map { wr.contains($0) } ?? false)
+      eligible = roleOK && (eligible || actions(el).contains(kAXPressAction as String))
+    }
+    let ch = kids(el)
+    if eligible {
+      var names: [String] = []
+      for a in [kAXTitleAttribute as String, kAXDescriptionAttribute as String, kAXHelpAttribute as String, "AXPlaceholderValue"] {
+        if let s = str(el, a) { names.append(s) }
+      }
+      if !_axEditableRoles.contains(r), let v = str(el, kAXValueAttribute as String) { names.append(v) }
+      // A field's <label for=…> is exposed as its title element.
+      if let tv = attr(el, kAXTitleUIElementAttribute as String), CFGetTypeID(tv) == AXUIElementGetTypeID() {
+        let t = tv as! AXUIElement
+        if let s = str(t, kAXValueAttribute as String) ?? str(t, kAXTitleAttribute as String) { names.append(s) }
+      }
+      // Text of static-text children (two levels — <button><span>Save</span></button>).
+      var texts: [String] = []
+      for c in ch {
+        if str(c, kAXRoleAttribute as String) == "AXStaticText", let s = str(c, kAXValueAttribute as String) { texts.append(s) }
+        else { for g in kids(c) where str(g, kAXRoleAttribute as String) == "AXStaticText" {
+          if let s = str(g, kAXValueAttribute as String) { texts.append(s) } } }
+      }
+      if !texts.isEmpty { names.append(texts.joined(separator: " ")) }
+      cands.append(Cand(el: el, role: r, names: names.map(axNormLabel).filter { !$0.isEmpty }, frameDepth: d))
+    }
+    for c in ch.reversed() { stack.append((c, d)) }
+  }
+
+  let exact = cands.filter { $0.names.contains(want) }
+  let partial = exact.isEmpty ? cands.filter { $0.names.contains(where: { $0.contains(want) }) } : []
+  let matches = exact.isEmpty ? partial : exact
+  let idx = max(1, nth)
+  guard idx <= matches.count else {
+    // Help the agent retry: candidates sharing a word with the label first, then the rest.
+    let words = Set(want.split(separator: " ").map(String.init).filter { $0.count > 2 })
+    let scored = cands.filter { !$0.names.isEmpty }.map { c -> (Cand, Int) in
+      let hay = c.names.joined(separator: " ")
+      return (c, words.filter { hay.contains($0) }.count)
+    }
+    let ranked = scored.enumerated().sorted { a, b in
+      a.element.1 != b.element.1 ? a.element.1 > b.element.1 : a.offset < b.offset
+    }.map { $0.element.0 }
+    var seen = Set<String>()
+    var list: [String] = []
+    for c in ranked {
+      let line = "\(axShortRole(c.role)) \"\(c.names.first!.prefix(60))\"\(c.frameDepth > 0 ? " [frame]" : "")"
+      if seen.insert(line).inserted { list.append(line) }
+      if list.count >= 15 { break }
+    }
+    let why = matches.isEmpty ? "no element named \"\(label)\"\(role.map { " with role \($0)" } ?? "")"
+                              : "only \(matches.count) match(es) for \"\(label)\", nth=\(idx)"
+    return ["error": "ax-label-not-found — \(why) in window \(windowId) (\(cands.count) candidates, \(visited) nodes). Candidates: " +
+            (list.isEmpty ? "(none)" : list.joined(separator: "; ")),
+            "candidates": list]
+  }
+  let target = matches[idx - 1]
+  let el = target.el
+  // Belt and braces: if the element can name its window, it must be ours.
+  if let ew = axWindowNumber(el), ew != windowId {
+    return ["error": "ax-label refused — matched element belongs to window \(ew), not \(windowId)"]
+  }
+
+  var err: AXError
+  switch action {
+  case "press":
+    err = AXUIElementPerformAction(el, kAXPressAction as CFString)
+  case "focus":
+    err = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+  default: // value
+    AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, (value ?? "") as CFString)
+  }
+  let name = target.names.first.map { String($0.prefix(60)) } ?? ""
+  if err != .success {
+    return ["error": "ax-\(action)-failed (\(err.rawValue)) on \(target.role) \"\(name)\""]
+  }
+  var out: [String: Any] = [
+    "result": "ax \(action) on \(target.role) \"\(name)\"\(target.frameDepth > 0 ? " inside a frame" : "") (\(exact.isEmpty ? "contains" : "exact") match \(idx)/\(matches.count), win \(windowId) via \(how), \(visited) nodes)",
+    "role": target.role, "name": name, "inFrame": target.frameDepth > 0, "matches": matches.count,
+  ]
+  if action == "press", !_axEditableRoles.contains(target.role) {
+    // A checkbox/radio reports its checked state as a number — cheap evidence the press
+    // landed. (Never echo a text field's value: it may be a password.)
+    usleep(150_000)
+    if let v = attr(el, kAXValueAttribute as String), CFGetTypeID(v) == CFNumberGetTypeID() {
+      out["valueAfter"] = (v as! NSNumber)
+    }
+  }
+  return out
 }
 
 
@@ -492,6 +746,17 @@ func handleLine(_ line: String) {
   // {"axDom": {"id": "mcpax-…", "action": "press"|"value"|"focus", "value": "…"}}
   if let ad = json["axDom"] as? [String: Any], let domId = ad["id"] as? String {
     respond(axDomAct(domId: domId, action: (ad["action"] as? String) ?? "press", value: ad["value"] as? String))
+    return
+  }
+
+  // {"axLabel": {"windowId": 5210, "label": "I'm not a robot", "role": "checkbox", "nth": 1,
+  //              "action": "press"|"value"|"focus", "value": "…"}}
+  if let al = json["axLabel"] as? [String: Any] {
+    guard let label = al["label"] as? String else { respond(["error": "axLabel needs 'label'"]); return }
+    let wid = Int64((al["windowId"] as? Int) ?? Int((al["windowId"] as? String) ?? "") ?? 0)
+    respond(axLabelAct(windowId: wid, label: label, role: al["role"] as? String,
+                       nth: (al["nth"] as? Int) ?? 1, action: (al["action"] as? String) ?? "press",
+                       value: al["value"] as? String))
     return
   }
 
