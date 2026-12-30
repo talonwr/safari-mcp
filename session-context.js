@@ -15,3 +15,8 @@ export const sessionCtx = new AsyncLocalStorage();
 export function currentSessionId() {
   return sessionCtx.getStore()?.sessionId ?? "_default";
 }
+
+/** Whether this HTTP request asked for ad and tracker blocking on the page it opens (transport.js). Never in stdio mode. */
+export function blockTrackersAsked() {
+  return sessionCtx.getStore()?.blockTrackers === true;
+}

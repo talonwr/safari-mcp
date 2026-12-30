@@ -27,7 +27,7 @@ function keepaliveSource() {
 
 test("Safari uses a wakeable nonpersistent background page", () => {
   assert.deepEqual(manifest.background, {
-    scripts: ["background.js"],
+    scripts: ["tracker-blocking.js", "background.js"],
     persistent: false,
   });
   assert.equal(Object.hasOwn(manifest.background, "service_worker"), false);

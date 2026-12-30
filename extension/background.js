@@ -318,6 +318,8 @@ async function _newTabForSession(sessionId, payload) {
   if (rawNavigationUrl && rawNavigationUrl !== "about:blank") {
     // Pass the caller's exact string. Parsing is permitted for validation/output, but
     // serializing it would corrupt signed query bytes and application fragments.
+    // Ad and tracker blocking there, only when the command asks (tracker-blocking.js).
+    if (typeof trackerBlocking !== "undefined") await trackerBlocking.prepare(newTab.id, payload);
     const acceptedTab = await browser.tabs.update(newTab.id, { url: rawNavigationUrl }).catch(() => {
       console.warn("Safari MCP: new tab navigation failed");
       return null;
@@ -1123,6 +1125,8 @@ async function handleCommand(type, payload) {
         world: "MAIN",
         func: () => { window.onbeforeunload = null; },
       }).catch(() => {});
+      // Ad and tracker blocking there, only when the command asks (tracker-blocking.js).
+      if (typeof trackerBlocking !== "undefined") await trackerBlocking.prepare(tabId, payload);
       await browser.tabs.update(tabId, { url: payload.url });
       await waitForTabLoad(tabId, payload.timeout || 30000);
 
@@ -2198,6 +2202,8 @@ async function handleCommand(type, payload) {
         world: "MAIN",
         func: () => { window.onbeforeunload = null; },
       }).catch(() => {});
+      // Ad and tracker blocking there, only when the command asks (tracker-blocking.js).
+      if (typeof trackerBlocking !== "undefined") await trackerBlocking.prepare(tabId, payload);
       await browser.tabs.update(tabId, { url: payload.url });
       await waitForTabLoad(tabId, payload.timeout || 30000);
       // Update the session cache like every other navigation command — without this,

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Safari MCP Bridge",
   "description": "Connects AI agents to Safari — fast JS execution, screenshots, clicks with your real cookies/logins",
-  "version": "2.10.36.1",
+  "version": "2.10.36.2",
   "icons": {
     "48": "images/icon-48.png",
     "96": "images/icon-96.png",
@@ -10,6 +10,7 @@
   },
   "background": {
     "scripts": [
+      "tracker-blocking.js",
       "background.js"
     ],
     "persistent": false
@@ -29,7 +30,8 @@
     "scripting",
     "tabs",
     "alarms",
-    "storage"
+    "storage",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "<all_urls>"

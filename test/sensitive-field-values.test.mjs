@@ -197,7 +197,8 @@ function oldExtensionSend(answer, { thermal = false } = {}) {
   const calls = [];
   const send = new Function(
     "_THERMAL_FILE", "_THERMAL_FREE", "_thermalGate", "_sendToExtension", "redactFieldValues", "redactReadPage",
-    `${between(INDEX, "function sendToExtension(", "\n}\n")}\n}\nreturn sendToExtension;`
+    `const _OPENS_PAGE = new Set(), blockTrackersAsked = () => false;
+${between(INDEX, "function sendToExtension(", "\n}\n")}\n}\nreturn sendToExtension;`
   )(
     thermal ? "/tmp/heat.json" : "", new Set(), async () => {},
     async (type, payload) => { calls.push(`${type} ${payload.selector || ""}`.trim()); return answer(type, payload); },

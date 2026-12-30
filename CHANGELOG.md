@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.25.0-randall.3] - 2026-12-30
+
+### Added
+- **Ad and tracker blocking on the page a call opens, only when the gate in front asks for it.** An HTTP request with `x-safari-block-trackers: 1` makes `new_tab`, `navigate` and `navigate_and_read` carry `blockTrackers`, and the extension then blocks a short list of ad and tracking hosts on that page's site for as long as that tab is open and hasn't been sent elsewhere (`extension/tracker-blocking.js`: the lists, the allow rules for entry forms, captchas, sign-ins and consent dialogs, and the sites it is never used on). Rules go by the site in the address bar: Safari 27.3 accepts `tabIds` in a rule and ignores it, which would block in every tab. Without the header nothing changes. The extension app has to be rebuilt; it asks for one more permission, `declarativeNetRequestWithHostAccess`. `test/tracker-blocking.test.mjs`. Manifest 2.10.36.2.
+
 ## [2.25.0-randall.1] - 2026-12-18
 
 A temporary fork ([talonwr/safari-mcp](https://github.com/talonwr/safari-mcp), branch `randall`) of 2.25.0 with one fix, kept only until upstream releases a fix for [#270](https://github.com/achiya-automation/safari-mcp/issues/270); then its users go back to the npm package and the released extension.

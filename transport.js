@@ -189,7 +189,9 @@ export async function startTransport(createMcpServer, env = process.env, hooks =
       }
 
       if (sid && lastSeen.has(sid)) lastSeen.set(sid, Date.now());
-      await sessionCtx.run({ sessionId: sid ?? "_init" }, () => transport.handleRequest(req, res, body));
+      // The gate in front asks for ad and tracker blocking on the page this call opens (extension/tracker-blocking.js).
+      const blockTrackers = req.headers["x-safari-block-trackers"] === "1";
+      await sessionCtx.run({ sessionId: sid ?? "_init", blockTrackers }, () => transport.handleRequest(req, res, body));
     } catch {
       if (!res.headersSent) {
         res.statusCode = 500;

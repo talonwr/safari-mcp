@@ -8,7 +8,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { startTransport } from "./transport.js";
-import { currentSessionId } from "./session-context.js";
+import { blockTrackersAsked, currentSessionId } from "./session-context.js";
 import { z } from "zod";
 import * as safari from "./safari.js";
 import { textResult, jsonResult, imageResult, errorResult, evalResult } from "./response.js";
@@ -1855,7 +1855,11 @@ async function _thermalGate(type) {
   }
 }
 
+// The commands that open a page, which can ask for ad and tracker blocking there (extension/tracker-blocking.js).
+const _OPENS_PAGE = new Set(["new_tab", "navigate", "navigate_and_read"]);
+
 function sendToExtension(type, payload = {}, timeoutMs = 30000) {
+  if (_OPENS_PAGE.has(type) && blockTrackersAsked()) payload = { ...payload, blockTrackers: true };
   const reply = !_THERMAL_FILE || _THERMAL_FREE.has(type)
     ? _sendToExtension(type, payload, timeoutMs)
     : _thermalGate(type).then(() => _sendToExtension(type, payload, timeoutMs));
