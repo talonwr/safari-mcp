@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
+import { request } from "node:http";
 import vm from "node:vm";
 import { sessionCtx, blockTrackersAsked } from "../session-context.js";
 
@@ -194,4 +195,38 @@ test("the three ways to open a page prepare first; the daemon carries the ask pe
   assert.equal(blockTrackersAsked(), false);
   sessionCtx.run({ sessionId: "s" }, () => assert.equal(blockTrackersAsked(), false));
   sessionCtx.run({ sessionId: "s", blockTrackers: true }, () => assert.equal(blockTrackersAsked(), true));
+});
+
+test("over HTTP, only a request carrying x-safari-block-trackers: 1 is asking, call by call in one session", async () => {
+  const { startTransport } = await import("../transport.js");
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { createServer } = await import("node:net");
+  const port = await new Promise((resolve) => { const s = createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+  const make = () => {
+    const server = new McpServer({ name: "t", version: "1" });
+    // Asked after a wait, as sendToExtension is.
+    server.tool("asked", "t", {}, async () => { await settle(); return { content: [{ type: "text", text: String(blockTrackersAsked()) }] }; });
+    return server;
+  };
+  const http = await startTransport(make, { SAFARI_MCP_HTTP: "1", SAFARI_MCP_HTTP_PORT: String(port) });
+  try {
+    // A connection per request, or the daemon's close would wait for them.
+    const post = (message, headers = {}) => new Promise((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port, path: "/mcp", method: "POST", agent: false, headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers } }, async (res) => {
+        let text = "";
+        for await (const chunk of res) text += chunk;
+        resolve({ headers: res.headers, text });
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify({ jsonrpc: "2.0", ...message }));
+    });
+    const opened = await post({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+    const session = { "mcp-session-id": opened.headers["mcp-session-id"], "mcp-protocol-version": "2025-06-18" };
+    let id = 1;
+    const asked = async (headers) => /"text":"(true|false)"/.exec((await post({ id: ++id, method: "tools/call", params: { name: "asked", arguments: {} } }, { ...session, ...headers })).text)?.[1];
+    // At once, so a mix-up between calls of one session would show.
+    assert.deepEqual(await Promise.all([asked({ "x-safari-block-trackers": "1" }), asked({}), asked({ "x-safari-block-trackers": "0" }), asked({ "x-safari-block-trackers": "1" })]), ["true", "false", "false", "true"]);
+  } finally {
+    await http.close();
+  }
 });
